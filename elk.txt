@@ -1,0 +1,215 @@
+#!/bin/bash
+#function: Elasticsearch+Logstash+Kibana 多节点部署
+#author: Mr.tan 2025.6.10
+##########################################
+
+[ "$(id -u)" != "0" ] && echo "错误：非root用户，权限不足！" && exit 1
+
+############### 系统初始化 ###############
+init_system() {
+    systemctl stop firewalld
+    systemctl disable firewalld
+    sed -i 's/SELINUX=.*/SELINUX=disabled/g' /etc/selinux/config
+    setenforce 0
+    echo "已完成系统初始化"
+}
+
+check_network() {
+    ping -c 3 www.baidu.com &> /dev/null
+    [ $? -ne 0 ] && echo "网络异常，请检查连接！" && exit 1
+    echo "网络连接正常"
+}
+
+install_elasticsearch() {
+    local es_file="/opt/elasticsearch-7.12.0-x86_64.rpm"
+    if [ ! -f "$es_file" ]; then
+        wget https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-7.12.0-x86_64.rpm -P /opt
+        [ $? -ne 0 ] && echo "Elasticsearch下载失败" && return 1
+    fi
+    rpm -i "$es_file"
+    chsh -s /bin/bash elasticsearch
+    echo "Elasticsearch 安装完成"
+}
+
+# 节点1：Redis + Nginx + Filebeat
+node1() {
+    init_system
+    check_network
+    local ip=$(hostname -I | awk '{print $1}')
+
+    # 安装Redis
+    yum install epel-release redis -y
+    sed -i '63s/bind 127.0.0.1/bind 0.0.0.0/' /etc/redis.conf
+    systemctl start redis
+    [ $? -eq 0 ] && echo "Redis启动成功" || { echo "Redis启动失败"; exit 1; }
+
+    # 安装Nginx
+    yum install -y gcc pcre-devel openssl-devel zlib-devel wget
+    local nginx_file="/usr/local/src/nginx-1.8.1.tar.gz"
+    if [ ! -f "$nginx_file" ]; then
+        wget http://nginx.org/download/nginx-1.8.1.tar.gz -P /usr/local/src
+        tar zxf "$nginx_file" -C /usr/local/src
+    fi
+    cd /usr/local/src/nginx-1.8.1
+    ./configure --prefix=/usr/local/nginx --with-http_ssl_module
+    make && make install
+    
+    # Nginx日志配置
+    mkdir -p /var/log/nginx
+    cat > /usr/local/nginx/conf/nginx.conf <<'EOF'
+user  nobody;
+worker_processes  1;
+events {
+    worker_connections  1024;
+}
+http {
+    include       mime.types;
+    default_type  application/octet-stream;
+    log_format json '{"@timestamp":"$time_iso8601",'
+                    '"remote_addr":"$remote_addr",'
+                    '"request":"$request",'
+                    '"status":$status,'
+                    '"body_bytes_sent":$body_bytes_sent}';
+    access_log  /var/log/nginx/access.log  json;
+    sendfile        on;
+    keepalive_timeout  65;
+    server {
+        listen       80;
+        server_name  localhost;
+        location / {
+            root   html;
+            index  index.html index.htm;
+        }
+    }
+}
+EOF
+    /usr/local/nginx/sbin/nginx
+    [ $? -eq 0 ] && echo "Nginx启动成功" || { echo "Nginx启动失败"; exit 1; }
+
+    # 安装Filebeat
+    local fb_file="/opt/filebeat-7.9.2-linux-x86_64.tar.gz"
+    if [ ! -f "$fb_file" ]; then
+        wget https://artifacts.elastic.co/downloads/beats/filebeat/filebeat-7.9.2-linux-x86_64.tar.gz -P /opt
+        tar -xzf "$fb_file" -C /usr/local
+    fi
+    mv /usr/local/filebeat-7.9.2-linux-x86_64 /usr/local/filebeat
+    
+    # Filebeat配置
+    cat > /usr/local/filebeat/filebeat.yml <<EOF
+filebeat.inputs:
+- type: log
+  paths: ["/var/log/nginx/*.log"]
+output.redis:
+  hosts: ["$ip:6379"]
+  key: "web_log"
+EOF
+    # 启动Filebeat
+    nohup /usr/local/filebeat/filebeat -c /usr/local/filebeat/filebeat.yml > /dev/null 2>&1 &
+    echo "Filebeat已启动"
+}
+
+# 节点2：Elasticsearch集群节点
+node2() {
+    init_system
+    check_network
+    local ip=$(hostname -I | awk '{print $1}')
+    read -p "输入node3节点的IP: " node3_ip
+    
+    install_elasticsearch || exit 1
+    
+    # ES配置
+    cat > /etc/elasticsearch/elasticsearch.yml <<EOF
+cluster.name: elk-cluster
+node.name: node-1
+network.host: 0.0.0.0
+http.port: 9200
+discovery.seed_hosts: ["$node3_ip"]
+cluster.initial_master_nodes: ["node-1"]
+http.cors.enabled: true
+http.cors.allow-origin: "*"
+EOF
+    systemctl start elasticsearch
+    [ $? -eq 0 ] && echo "Elasticsearch启动成功" || { echo "Elasticsearch启动失败"; exit 1; }
+}
+
+# 节点3：ES节点 + Logstash + Kibana
+node3() {
+    init_system
+    check_network
+    local ip=$(hostname -I | awk '{print $1}')
+    read -p "输入node2节点的IP: " node2_ip
+    
+    install_elasticsearch || exit 1
+    
+    # ES配置
+    cat > /etc/elasticsearch/elasticsearch.yml <<EOF
+cluster.name: elk-cluster
+node.name: node-2
+network.host: 0.0.0.0
+http.port: 9200
+discovery.seed_hosts: ["$node2_ip"]
+EOF
+    systemctl start elasticsearch
+    [ $? -eq 0 ] && echo "Elasticsearch启动成功" || { echo "Elasticsearch启动失败"; exit 1; }
+
+    # 安装Logstash
+    local ls_file="/opt/logstash-7.12.0-x86_64.rpm"
+    [ ! -f "$ls_file" ] && wget https://mirrors.huaweicloud.com/logstash/7.12.0/logstash-7.12.0-x86_64.rpm -P /opt
+    rpm -i "$ls_file"
+    
+    # Logstash配置
+    mkdir -p /etc/logstash/conf.d
+    cat > /etc/logstash/conf.d/redis.conf <<'EOF'
+input {
+  redis {
+    host => "NODE1_IP"
+    port => 6379
+    key => "web_log"
+    data_type => "list"
+  }
+}
+output {
+  elasticsearch {
+    hosts => ["http://localhost:9200"]
+    index => "nginx-log-%{+YYYY.MM.dd}"
+  }
+}
+EOF
+    sed -i "s/NODE1_IP/$node1_ip/" /etc/logstash/conf.d/redis.conf
+    systemctl start logstash
+    [ $? -eq 0 ] && echo "Logstash启动成功" || { echo "Logstash启动失败"; exit 1; }
+
+    # 安装Kibana
+    local kb_file="/opt/kibana-7.12.0-x86_64.rpm"
+    [ ! -f "$kb_file" ] && wget https://artifacts.elastic.co/downloads/kibana/kibana-7.12.0-x86_64.rpm -P /opt
+    rpm -i "$kb_file"
+    
+    # Kibana配置
+    cat > /etc/kibana/kibana.yml <<EOF
+server.port: 5601
+server.host: "0.0.0.0"
+elasticsearch.hosts: ["http://localhost:9200"]
+i18n.locale: "zh-CN"
+EOF
+    systemctl start kibana
+    [ $? -eq 0 ] && echo "Kibana启动成功" || { echo "Kibana启动失败"; exit 1; }
+    echo -e "\n\033[32m部署完成！请通过 http://$ip:5601 访问Kibana\033[0m"
+}
+
+### 主控制菜单 ###
+main() {
+    echo "请选择部署节点类型:"
+    echo "1) 前端节点 (Nginx+Redis+Filebeat)"
+    echo "2) ES集群节点1"
+    echo "3) ES集群节点2 + Logstash + Kibana"
+    read -p "请输入选项 [1-3]: " choice
+
+    case $choice in
+        1) node1 ;;
+        2) node2 ;;
+        3) node3 ;;
+        *) echo "无效选项"; exit 1 ;;
+    esac
+}
+
+main
